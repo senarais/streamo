@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   useAccount,
+  useBalance,
   useChainId,
   useConfig,
   useReadContract,
@@ -10,14 +11,16 @@ import {
   useWriteContract,
 } from "wagmi";
 import { readContract } from "wagmi/actions";
-import { parseUnits, formatUnits, type Address, type Hex } from "viem";
+import { formatUnits, parseUnits, type Address, type Hex } from "viem";
 import { streamoDonationsAbi, mockErc20Abi } from "@/lib/abi";
 import { donationsAddress, tokens, activeChain, explorerUrl, gasCeilings } from "@/lib/config";
 import { estimateGasLimit, humanizeRevert } from "@/lib/gas";
 import { WalletButton } from "@/components/WalletButton";
+import type { DonationAlert } from "@/lib/types";
 
 const MAX_NAME = 32;
 const MAX_MESSAGE = 280;
+const QUICK_AMOUNTS = ["0.05", "0.1", "0.5", "1"];
 
 type Status =
   | { kind: "idle" }
@@ -37,13 +40,10 @@ export default function DonateClient({ handle }: { handle: string }) {
   const [message, setMessage] = useState("");
   const [status, setStatus] = useState<Status>({ kind: "idle" });
 
-  const token = useMemo(
-    () => tokens.find((t) => t.symbol === symbol) ?? tokens[0],
-    [symbol],
-  );
+  const token = useMemo(() => tokens.find((t) => t.symbol === symbol) ?? tokens[0], [symbol]);
 
   // Resolve the handle to the streamer's payout address. Everything downstream
-  // uses the address, which keeps the donation itself on the cheap code path.
+  // uses the address, which keeps the donation on the cheaper code path.
   const {
     data: streamer,
     isLoading: resolving,
@@ -66,7 +66,7 @@ export default function DonateClient({ handle }: { handle: string }) {
 
   // Tell the server as soon as the donation is mined so the overlay fires now
   // rather than on the watcher's next poll. Purely a latency win — the poller
-  // is still the source of truth, so a failure here is not worth surfacing.
+  // remains the source of truth, so a failure here is not worth surfacing.
   useEffect(() => {
     if (status.kind !== "done" || receipt.data?.status !== "success") return;
     void fetch("/api/notify", {
@@ -154,11 +154,12 @@ export default function DonateClient({ handle }: { handle: string }) {
         });
 
         setStatus({ kind: "working", label: "Menunggu approve masuk block…" });
-        const publicClient = config.getClient({ chainId: activeChain.id });
+        const { waitForTransactionReceipt } = await import("viem/actions");
         // The donation's gas estimate below runs against post-approve state, so
         // it must not start until the approval is actually mined.
-        const { waitForTransactionReceipt } = await import("viem/actions");
-        await waitForTransactionReceipt(publicClient as never, { hash: approveHash });
+        await waitForTransactionReceipt(config.getClient({ chainId: activeChain.id }) as never, {
+          hash: approveHash,
+        });
       }
 
       setStatus({ kind: "working", label: "Menghitung gas…" });
@@ -186,15 +187,6 @@ export default function DonateClient({ handle }: { handle: string }) {
     }
   }
 
-  if (!donationsAddress) {
-    return (
-      <div className="banner">
-        Kontrak belum di-deploy. Set <code>NEXT_PUBLIC_DONATIONS_ADDRESS</code> di{" "}
-        <code>web/.env.local</code>, lalu restart server.
-      </div>
-    );
-  }
-
   const wrongNetwork = isConnected && chainId !== activeChain.id;
   const busy = status.kind === "working";
 
@@ -205,114 +197,185 @@ export default function DonateClient({ handle }: { handle: string }) {
         <WalletButton />
       </div>
 
-      <div className="panel">
-        <h2>Donasi ke @{handle}</h2>
+      {!donationsAddress ? (
+        <div className="banner">
+          Kontrak belum dikonfigurasi. Isi <code>NEXT_PUBLIC_DONATIONS_ADDRESS</code> di{" "}
+          <code>web/.env.local</code>, lalu restart server.
+        </div>
+      ) : (
+        <div className="panel">
+          <h2>Kirim donasi</h2>
 
-        {resolving && <p className="note">Mencari streamer di kontrak…</p>}
-        {resolveError && <div className="error">{humanizeRevert(resolveError)}</div>}
-        {!resolving && !resolveError && !isRegistered && (
-          <div className="banner" style={{ marginBottom: 0 }}>
-            Handle <code>{handle}</code> belum terdaftar. Streamer harus register dulu di{" "}
-            <a href="/dashboard">dashboard</a>.
-          </div>
-        )}
+          {resolving && <p className="note">Mencari @{handle} di kontrak…</p>}
+          {resolveError && <div className="error">{humanizeRevert(resolveError)}</div>}
 
-        {isRegistered && (
-          <>
-            <p className="note">
-              Dana langsung masuk ke <code>{streamerAddress}</code> dalam transaksi yang sama —
-              kontrak tidak pernah menahan dana.
-            </p>
+          {!resolving && !resolveError && !isRegistered && (
+            <div className="empty">
+              Handle <code>{handle}</code> belum terdaftar. Streamer perlu mendaftar dulu lewat{" "}
+              <a href="/dashboard">Dashboard</a>.
+            </div>
+          )}
 
-            <div className="row">
-              <div className="field">
-                <label htmlFor="token">Token</label>
-                <select
-                  id="token"
-                  value={symbol}
-                  onChange={(e) => setSymbol(e.target.value)}
-                  disabled={busy}
+          {isRegistered && (
+            <>
+              <p className="note" style={{ marginTop: -6 }}>
+                Dana langsung masuk ke{" "}
+                <a
+                  className="mono"
+                  href={`${explorerUrl}/address/${streamerAddress}`}
+                  target="_blank"
+                  rel="noreferrer"
                 >
-                  {tokens.map((t) => (
-                    <option key={t.symbol} value={t.symbol}>
-                      {t.symbol}
-                    </option>
-                  ))}
-                </select>
+                  {streamerAddress?.slice(0, 10)}…{streamerAddress?.slice(-8)} ↗
+                </a>{" "}
+                di transaksi yang sama.
+              </p>
+
+              <div className="row" style={{ marginTop: 16 }}>
+                <div className="field">
+                  <label htmlFor="token">Token</label>
+                  <select
+                    id="token"
+                    value={symbol}
+                    onChange={(e) => setSymbol(e.target.value)}
+                    disabled={busy}
+                  >
+                    {tokens.map((t) => (
+                      <option key={t.symbol} value={t.symbol}>
+                        {t.symbol}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="amount">Jumlah</label>
+                  <input
+                    id="amount"
+                    value={amount}
+                    onChange={(e) => setAmount(e.target.value)}
+                    inputMode="decimal"
+                    disabled={busy}
+                  />
+                </div>
               </div>
+
+              <div className="btn-row" style={{ marginTop: -4, marginBottom: 16 }}>
+                {QUICK_AMOUNTS.map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    className="secondary small"
+                    disabled={busy}
+                    onClick={() => setAmount(q)}
+                  >
+                    {q}
+                  </button>
+                ))}
+                <Balance token={token} />
+              </div>
+
               <div className="field">
-                <label htmlFor="amount">Jumlah</label>
+                <label htmlFor="name">Nama kamu · maks {MAX_NAME} byte</label>
                 <input
-                  id="amount"
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
-                  inputMode="decimal"
+                  id="name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Anonymous"
+                  maxLength={MAX_NAME}
                   disabled={busy}
                 />
               </div>
-            </div>
 
-            <div className="field">
-              <label htmlFor="name">Nama kamu ({MAX_NAME} byte max)</label>
-              <input
-                id="name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Anonymous"
-                maxLength={MAX_NAME}
-                disabled={busy}
-              />
-            </div>
-
-            <div className="field">
-              <label htmlFor="message">
-                Pesan — dibacain TTS di stream ({message.length}/{MAX_MESSAGE})
-              </label>
-              <textarea
-                id="message"
-                value={message}
-                onChange={(e) => setMessage(e.target.value)}
-                maxLength={MAX_MESSAGE}
-                placeholder="Semangat terus streamnya bang!"
-                disabled={busy}
-              />
-            </div>
-
-            <button onClick={donate} disabled={!isConnected || wrongNetwork || busy}>
-              {busy
-                ? (status as { label: string }).label
-                : `Donasi ${amount || "0"} ${token.symbol}`}
-            </button>
-
-            {!isConnected && <div className="note" style={{ marginTop: 10 }}>Connect wallet dulu.</div>}
-
-            {status.kind === "error" && <div className="error">{status.message}</div>}
-
-            {status.kind === "done" && (
-              <div className="ok">
-                {receipt.isLoading && "Transaksi terkirim, menunggu konfirmasi…"}
-                {receipt.data?.status === "success" && "Donasi terkirim! Alert harusnya udah muncul di OBS."}
-                {receipt.data?.status === "reverted" && "Transaksi ter-revert di chain."}
-                <div style={{ marginTop: 6 }}>
-                  <a
-                    href={`${explorerUrl}/tx/${status.txHash}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="mono"
-                  >
-                    {status.txHash.slice(0, 18)}… ↗
-                  </a>
-                </div>
+              <div className="field">
+                <label htmlFor="message">
+                  Pesan — dibacakan di stream · {message.length}/{MAX_MESSAGE}
+                </label>
+                <textarea
+                  id="message"
+                  value={message}
+                  onChange={(e) => setMessage(e.target.value)}
+                  maxLength={MAX_MESSAGE}
+                  placeholder="Semangat terus streamnya!"
+                  disabled={busy}
+                />
               </div>
-            )}
-          </>
-        )}
-      </div>
+
+              <button onClick={donate} disabled={!isConnected || wrongNetwork || busy}>
+                {busy
+                  ? (status as { label: string }).label
+                  : `Donasi ${amount || "0"} ${token.symbol}`}
+              </button>
+
+              {!isConnected && (
+                <p className="note" style={{ marginTop: 12 }}>
+                  Hubungkan wallet dulu di panel di atas.
+                </p>
+              )}
+
+              {status.kind === "error" && <div className="error">{status.message}</div>}
+
+              {status.kind === "done" && (
+                <div className="ok">
+                  {receipt.isLoading && "Transaksi terkirim, menunggu konfirmasi…"}
+                  {receipt.data?.status === "success" &&
+                    "Donasi terkirim. Alert sudah muncul di stream."}
+                  {receipt.data?.status === "reverted" && "Transaksi ter-revert di chain."}
+                  <div style={{ marginTop: 6 }}>
+                    <a
+                      className="mono"
+                      href={`${explorerUrl}/tx/${status.txHash}`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {status.txHash.slice(0, 20)}… ↗
+                    </a>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {isRegistered && token.address !== null && (
         <TokenFaucet token={token.address} symbol={token.symbol} decimals={token.decimals} />
       )}
+
+      {isRegistered && <RecentDonations handle={handle} />}
     </>
+  );
+}
+
+/** Current balance for the selected token, so donors don't guess. */
+function Balance({ token }: { token: (typeof tokens)[number] }) {
+  const { address, isConnected } = useAccount();
+
+  const native = useBalance({
+    address,
+    query: { enabled: isConnected && token.address === null },
+  });
+
+  const erc20 = useReadContract({
+    abi: mockErc20Abi,
+    address: token.address ?? undefined,
+    functionName: "balanceOf",
+    args: address ? [address] : undefined,
+    query: { enabled: isConnected && token.address !== null },
+  });
+
+  if (!isConnected) return null;
+
+  const raw =
+    token.address === null
+      ? native.data?.value
+      : (erc20.data as bigint | undefined);
+
+  if (raw === undefined) return null;
+
+  return (
+    <span className="note mono" style={{ alignSelf: "center" }}>
+      saldo {formatUnits(raw, token.decimals).replace(/(\.\d{4})\d+$/, "$1")} {token.symbol}
+    </span>
   );
 }
 
@@ -339,36 +402,90 @@ function TokenFaucet({
   });
 
   return (
-    <div className="panel">
+    <div className="panel panel-tight">
       <h2>Faucet {symbol}</h2>
-      <p className="note">
-        Saldo kamu:{" "}
-        <code>
+      <div className="btn-row">
+        <button
+          className="secondary"
+          disabled={!isConnected}
+          onClick={async () => {
+            try {
+              setState("Minting…");
+              await writeContractAsync({
+                abi: mockErc20Abi,
+                address: token,
+                functionName: "faucet",
+                args: [],
+              });
+              setState("Berhasil. Saldo menyusul beberapa detik lagi.");
+              setTimeout(() => void refetch(), 2500);
+            } catch (err) {
+              setState(humanizeRevert(err));
+            }
+          }}
+        >
+          Ambil {symbol} gratis
+        </button>
+        <span className="note mono" style={{ alignSelf: "center" }}>
+          saldo{" "}
           {balance !== undefined ? formatUnits(balance as bigint, decimals) : "—"} {symbol}
-        </code>
-      </p>
-      <button
-        className="secondary"
-        disabled={!isConnected}
-        onClick={async () => {
-          try {
-            setState("Minting…");
-            await writeContractAsync({
-              abi: mockErc20Abi,
-              address: token,
-              functionName: "faucet",
-              args: [],
-            });
-            setState("Minted. Refresh saldo sebentar lagi.");
-            setTimeout(() => void refetch(), 2000);
-          } catch (err) {
-            setState(humanizeRevert(err));
-          }
-        }}
-      >
-        Ambil {symbol} gratis
-      </button>
-      {state && <div className="note" style={{ marginTop: 10 }}>{state}</div>}
+        </span>
+      </div>
+      {state && (
+        <p className="note" style={{ marginTop: 12 }}>
+          {state}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** Real on-chain activity for this streamer, so the page isn't a dead form. */
+function RecentDonations({ handle }: { handle: string }) {
+  const [rows, setRows] = useState<DonationAlert[] | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = () =>
+      fetch(`/api/donations/${handle}?limit=8`)
+        .then((r) => r.json())
+        .then((d: { donations?: DonationAlert[] }) => {
+          if (!cancelled) setRows((d.donations ?? []).filter((x) => x.txHash !== "0x"));
+        })
+        .catch(() => {
+          if (!cancelled) setRows([]);
+        });
+
+    void load();
+    const timer = setInterval(load, 6000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [handle]);
+
+  if (!rows || rows.length === 0) return null;
+
+  return (
+    <div className="panel">
+      <h2>Donasi terbaru</h2>
+      <div className="scroll-x">
+        <table>
+          <tbody>
+            {rows.map((d) => (
+              <tr key={d.key}>
+                <td style={{ width: "1%", whiteSpace: "nowrap" }}>
+                  <strong>{d.name}</strong>
+                </td>
+                <td className="mono" style={{ width: "1%", whiteSpace: "nowrap" }}>
+                  {d.amountFormatted} {d.symbol}
+                </td>
+                <td className="note">{d.message}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

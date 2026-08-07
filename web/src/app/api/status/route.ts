@@ -28,6 +28,6 @@ export async function GET() {
     contract: donationsAddress,
     tokens: tokens.map((t) => ({ symbol: t.symbol, address: t.address, decimals: t.decimals })),
     watcher: watcherStatus(),
-    overlays: { total: bus.listenerCount(), channels: bus.channels() },
+    overlays: { total: bus.listenerCount(), byChannel: bus.channelCounts() },
   });
 }

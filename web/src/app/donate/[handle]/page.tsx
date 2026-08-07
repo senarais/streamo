@@ -10,10 +10,11 @@ export default async function DonatePage({ params }: { params: Promise<{ handle:
   return (
     <>
       <Nav />
-      <main>
-        <h1>Donasi ke @{normalized}</h1>
-        <p className="sub">
-          Donasi kamu langsung masuk ke wallet streamer, dan pesannya dibacain otomatis di stream.
+      <main className="shell">
+        <p className="eyebrow">Donasi</p>
+        <h1>@{normalized}</h1>
+        <p className="lede">
+          Pesan kamu dibacakan otomatis di stream, dan donasinya langsung masuk ke wallet streamer.
         </p>
         <DonateClient handle={normalized} />
       </main>

@@ -78,6 +78,17 @@ class AlertBus {
   channels(): string[] {
     return [...this.listeners.keys()];
   }
+
+  /**
+   * Listener count per channel. The dashboard needs this to say "your overlay is
+   * connected" truthfully — a bare list of channel names can't distinguish one
+   * OBS source from three, nor whose overlay is actually attached.
+   */
+  channelCounts(): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const [channel, set] of this.listeners) counts[channel] = set.size;
+    return counts;
+  }
 }
 
 const globalRef = globalThis as unknown as { __streamoBus?: AlertBus };

@@ -33,6 +33,9 @@ Ada **dua jalur** yang masuk ke satu sink yang di-dedup:
 
 - **Watcher** (sumber kebenaran) — polling `eth_getLogs` tiap detik. Donasi tetap muncul
   walau donatur nutup tab, bayar dari dapp lain, atau browsernya nggak pernah lapor.
+  Saat start, dia **replay dari blok deploy**, jadi riwayat donasi dan daftar streamer
+  dibangun ulang dari chain — bukan cuma dari yang kebetulan kejadian pas server nyala.
+  Hapus `web/.streamo/` kapan aja, isinya bakal ke-sync ulang sendiri.
 - **Instant notify** — browser donatur kirim txHash begitu confirmed. Server **baca ulang
   receipt-nya dari chain** sebelum percaya apa pun, jadi ini murni optimasi latensi, bukan
   lubang keamanan. txHash palsu nggak nemu event `Donation` dan jadi no-op.
@@ -55,7 +58,8 @@ forge script script/Deploy.s.sol:Deploy \
   --rpc-url monad_testnet --broadcast
 ```
 
-Output-nya udah dalam format yang tinggal di-copy ke `web/.env.local`.
+Output-nya udah dalam format yang tinggal di-copy ke `web/.env.local`, termasuk
+`NEXT_PUBLIC_START_BLOCK` — itu yang bikin watcher bisa replay riwayat dari awal.
 
 ### 2. Jalanin web
 
@@ -174,13 +178,25 @@ dedup bikin scan ulang jadi gratis.
 | TTS server | teks pendek & >180 char | `audio/mpeg` valid, chunking + concat jalan |
 | Transparansi overlay | computed style | `rgba(0,0,0,0)` di `html` & `body` |
 | Autoplay | `Audio.play()` di halaman overlay | Jalan; kalau keblokir muncul tombol unlock |
+| Backfill dari blok deploy | Monad testnet asli, 4.080 blok | Selesai ~25 dtk, cursor naik bertahap, 0 error |
+| Tally overlay | Buka overlay di tab lain | Lampu flip merah → hijau seketika |
+| Wallet asli | MetaMask di Monad Testnet | Tersambung, chain pill benar |
 
 ---
 
 ## Troubleshooting
 
-Buka **`/api/status`** duluan — di situ ada jawaban tiga pertanyaan yang biasanya jadi
-biang masalah: RPC nyambung nggak, cursor watcher jalan nggak, dan overlay-nya kekonek nggak.
+Tiap halaman punya **tally strip** di atas — tiga lampu berisi nilai yang beneran diukur
+tiap 4 detik, bukan status hardcoded:
+
+| Lampu | Hijau | Kuning / merah |
+|---|---|---|
+| **Chain** | RPC nyambung + nomor blok terkini | Merah: RPC nggak terjangkau |
+| **Watcher** | Aktif + jumlah donasi terproses | Kuning: lagi replay. Merah: mati/error |
+| **Overlay OBS** | Browser Source kamu tersambung | Merah: belum ada yang konek |
+
+Kalau ketiganya hijau tapi alert tetap nggak muncul, buka **`/api/status`** buat versi
+mentahnya — di situ ada `blocksBehind`, `lastError`, dan daftar channel yang tersambung.
 
 | Gejala | Kemungkinan penyebab |
 |---|---|

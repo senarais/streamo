@@ -1,11 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useAccount, useChainId, useConfig, useReadContract, useWriteContract } from "wagmi";
+import { formatUnits, parseUnits } from "viem";
 import { streamoDonationsAbi } from "@/lib/abi";
 import { donationsAddress, activeChain, explorerUrl, gasCeilings, tokens } from "@/lib/config";
 import { estimateGasLimit, humanizeRevert } from "@/lib/gas";
 import { WalletButton } from "@/components/WalletButton";
+import { TallyStrip } from "@/components/TallyStrip";
 import type { DonationAlert, StreamerSettings } from "@/lib/types";
 import { defaultSettings } from "@/lib/types";
 
@@ -34,7 +36,7 @@ export default function DashboardClient() {
     if (!donationsAddress || !account) return;
     const candidate = handleInput.trim().toLowerCase();
     if (!/^[a-z0-9_]{3,24}$/.test(candidate)) {
-      setRegisterState("Handle harus 3–24 karakter, hanya huruf/angka/underscore.");
+      setRegisterState("Handle harus 3–24 karakter: huruf, angka, atau underscore.");
       return;
     }
 
@@ -60,7 +62,7 @@ export default function DashboardClient() {
         gas,
       });
 
-      setRegisterState("Menunggu konfirmasi…");
+      setRegisterState("Menunggu konfirmasi di chain…");
       const { waitForTransactionReceipt } = await import("viem/actions");
       await waitForTransactionReceipt(config.getClient({ chainId: activeChain.id }) as never, {
         hash: txHash,
@@ -75,78 +77,102 @@ export default function DashboardClient() {
     }
   }
 
-  if (!donationsAddress) {
-    return (
-      <div className="banner">
-        Kontrak belum di-deploy. Deploy dulu, lalu isi <code>NEXT_PUBLIC_DONATIONS_ADDRESS</code> di{" "}
-        <code>web/.env.local</code> dan restart <code>npm run dev</code>.
-        <br />
-        <br />
-        Tombol <strong>Test Alert</strong> di bawah tetap jalan tanpa kontrak — cukup buat nyetel
-        posisi dan volume di OBS.
-        <OverlayTools handle="demo" />
-      </div>
-    );
-  }
-
   return (
     <>
+      {/* Wallet sits above every gate: connecting needs no contract, and a
+          streamer must be able to verify their wallet works before spending
+          gas on registration. */}
+      <TallyStrip handle={hasHandle ? handle : undefined} />
+
       <div className="panel">
         <h2>Wallet</h2>
         <WalletButton />
       </div>
 
-      <div className="panel">
-        <h2>Handle</h2>
-        {!isConnected && <p className="note">Connect wallet dulu buat daftar handle.</p>}
+      {!donationsAddress ? (
+        <div className="banner">
+          Kontrak belum dikonfigurasi. Isi <code>NEXT_PUBLIC_DONATIONS_ADDRESS</code> di{" "}
+          <code>web/.env.local</code>, lalu restart server. Registrasi handle dan donasi belum
+          bisa dipakai sampai itu diisi.
+        </div>
+      ) : (
+        <div className="panel">
+          <h2>Handle</h2>
+          {!isConnected && <p className="note">Hubungkan wallet untuk mendaftarkan handle.</p>}
 
-        {isConnected && hasHandle && (
-          <p>
-            Wallet ini terdaftar sebagai <code>@{handle}</code>.{" "}
-            <a href={`/donate/${handle}`} target="_blank" rel="noreferrer">
-              Buka halaman donasi ↗
-            </a>
-          </p>
-        )}
+          {isConnected && hasHandle && (
+            <p style={{ margin: 0 }}>
+              Wallet ini terdaftar sebagai <code>@{handle}</code>.{" "}
+              <a href={`/donate/${handle}`} target="_blank" rel="noreferrer">
+                Buka halaman donasi ↗
+              </a>
+            </p>
+          )}
 
-        {isConnected && !hasHandle && (
-          <>
-            <div className="field">
-              <label htmlFor="handle">Pilih handle (a–z, 0–9, underscore)</label>
-              <input
-                id="handle"
-                value={handleInput}
-                onChange={(e) => setHandleInput(e.target.value)}
-                placeholder="sena"
-                disabled={busy}
-              />
-            </div>
-            <button onClick={register} disabled={busy || chainId !== activeChain.id}>
-              {busy ? "Memproses…" : "Daftarkan handle"}
-            </button>
-          </>
-        )}
+          {isConnected && !hasHandle && (
+            <>
+              <div className="field">
+                <label htmlFor="handle">Handle — huruf kecil, angka, underscore</label>
+                <input
+                  id="handle"
+                  value={handleInput}
+                  onChange={(e) => setHandleInput(e.target.value)}
+                  placeholder="sena"
+                  disabled={busy}
+                />
+              </div>
+              <button onClick={register} disabled={busy || chainId !== activeChain.id}>
+                {busy ? "Memproses…" : "Daftarkan handle"}
+              </button>
+              {chainId !== activeChain.id && (
+                <p className="note" style={{ marginTop: 10 }}>
+                  Pindah ke {activeChain.name} dulu di panel Wallet.
+                </p>
+              )}
+            </>
+          )}
 
-        {registerState && <div className="note" style={{ marginTop: 10 }}>{registerState}</div>}
-      </div>
+          {registerState && (
+            <p className="note" style={{ marginTop: 12 }}>
+              {registerState}
+            </p>
+          )}
+        </div>
+      )}
 
-      {hasHandle && <OverlayTools handle={handle} />}
-      {hasHandle && <SettingsPanel handle={handle} />}
-      {hasHandle && <History handle={handle} />}
+      {hasHandle && (
+        <>
+          <OverlayTools handle={handle} />
+          <SettingsPanel handle={handle} />
+          <History handle={handle} />
+        </>
+      )}
     </>
   );
 }
 
-/** The bit a streamer actually copies into OBS, plus a no-cost preview. */
+/**
+ * The origin is browser-only. `useSyncExternalStore` reads it with an explicit
+ * server snapshot instead of a setState-in-effect, so SSR renders an empty URL
+ * and hydration fills it in without an extra render pass.
+ */
+const originStore = {
+  subscribe: () => () => {},
+  getSnapshot: () => window.location.origin,
+  getServerSnapshot: () => "",
+};
+
+/** The URL a streamer pastes into OBS, plus a zero-cost preview. */
 function OverlayTools({ handle }: { handle: string }) {
-  const [origin, setOrigin] = useState("");
+  const origin = useSyncExternalStore(
+    originStore.subscribe,
+    originStore.getSnapshot,
+    originStore.getServerSnapshot,
+  );
   const [testState, setTestState] = useState<string | null>(null);
   const [testAmount, setTestAmount] = useState("1");
   const [testSymbol, setTestSymbol] = useState(tokens[0].symbol);
   const [copied, setCopied] = useState(false);
-
-  // window is unavailable during SSR; the URL is only meaningful in the browser.
-  useEffect(() => setOrigin(window.location.origin), []);
 
   const overlayUrl = origin ? `${origin}/overlay/${handle}` : "";
 
@@ -161,18 +187,18 @@ function OverlayTools({ handle }: { handle: string }) {
           amount: testAmount,
           symbol: testSymbol,
           name: "Test Donatur",
-          message: "Ini alert percobaan dari Streamo. Kalau kedengeran, TTS-nya udah jalan!",
+          message: "Ini alert percobaan dari Streamo. Kalau terdengar, TTS sudah jalan.",
         }),
       });
       const data = (await res.json()) as { delivered?: number; error?: string };
       if (!res.ok) {
-        setTestState(data.error ?? "Gagal kirim test alert.");
+        setTestState(data.error ?? "Gagal mengirim test alert.");
         return;
       }
       setTestState(
         data.delivered
-          ? `Terkirim ke ${data.delivered} overlay yang lagi konek.`
-          : "Terkirim, tapi belum ada overlay yang konek. Buka URL overlay di OBS atau tab baru dulu.",
+          ? `Terkirim ke ${data.delivered} overlay.`
+          : "Terkirim, tapi belum ada overlay yang tersambung. Buka URL overlay di OBS dulu.",
       );
     } catch (err) {
       setTestState(err instanceof Error ? err.message : String(err));
@@ -182,32 +208,55 @@ function OverlayTools({ handle }: { handle: string }) {
   return (
     <div className="panel">
       <h2>Overlay OBS</h2>
-      <p className="note">
-        Di OBS: <strong>Sources → + → Browser</strong>, tempel URL ini, set{" "}
-        <strong>1920×1080</strong>, centang <strong>Control audio via OBS</strong>, dan{" "}
-        <strong>matikan</strong> &ldquo;Shutdown source when not visible&rdquo;.
-      </p>
 
       <div className="field">
-        <input readOnly value={overlayUrl} className="mono" onFocus={(e) => e.target.select()} />
+        <label htmlFor="overlay-url">URL Browser Source</label>
+        <input
+          id="overlay-url"
+          readOnly
+          value={overlayUrl}
+          className="mono"
+          onFocus={(e) => e.target.select()}
+        />
       </div>
-      <button
-        className="secondary"
-        disabled={!overlayUrl}
-        onClick={async () => {
-          await navigator.clipboard.writeText(overlayUrl);
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1500);
-        }}
-      >
-        {copied ? "Tersalin!" : "Salin URL overlay"}
-      </button>
 
-      <hr style={{ border: 0, borderTop: "1px solid var(--border)", margin: "20px 0" }} />
+      <div className="btn-row">
+        <button
+          className="secondary"
+          disabled={!overlayUrl}
+          onClick={async () => {
+            await navigator.clipboard.writeText(overlayUrl);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          }}
+        >
+          {copied ? "Tersalin" : "Salin URL"}
+        </button>
+        <a
+          className="note"
+          href={`${overlayUrl}?debug=1`}
+          target="_blank"
+          rel="noreferrer"
+          style={{ alignSelf: "center" }}
+        >
+          Buka mode debug ↗
+        </a>
+      </div>
+
+      <p className="note" style={{ marginTop: 14 }}>
+        Di OBS: <strong>Sources → + → Browser</strong>, ukuran <strong>1920×1080</strong>, centang{" "}
+        <strong>Control audio via OBS</strong>, dan matikan{" "}
+        <strong>Shutdown source when not visible</strong>.
+      </p>
+
+      <hr className="divider" />
 
       <h2>Test alert</h2>
-      <p className="note">Tanpa transaksi on-chain — buat nyetel posisi, volume, dan cek TTS.</p>
-      <div className="row">
+      <p className="note" style={{ marginTop: -6 }}>
+        Tanpa transaksi on-chain. Dipakai untuk menyetel posisi, volume, dan memastikan TTS bunyi.
+      </p>
+
+      <div className="row" style={{ marginTop: 14 }}>
         <div className="field">
           <label htmlFor="t-amount">Jumlah</label>
           <input id="t-amount" value={testAmount} onChange={(e) => setTestAmount(e.target.value)} />
@@ -223,8 +272,13 @@ function OverlayTools({ handle }: { handle: string }) {
           </select>
         </div>
       </div>
+
       <button onClick={fireTest}>Kirim test alert</button>
-      {testState && <div className="note" style={{ marginTop: 10 }}>{testState}</div>}
+      {testState && (
+        <p className="note" style={{ marginTop: 12 }}>
+          {testState}
+        </p>
+      )}
     </div>
   );
 }
@@ -232,6 +286,7 @@ function OverlayTools({ handle }: { handle: string }) {
 function SettingsPanel({ handle }: { handle: string }) {
   const [settings, setSettings] = useState<StreamerSettings>(defaultSettings);
   const [saved, setSaved] = useState(false);
+  const [minError, setMinError] = useState<string | null>(null);
 
   useEffect(() => {
     void fetch(`/api/settings/${handle}`)
@@ -242,8 +297,7 @@ function SettingsPanel({ handle }: { handle: string }) {
 
   const save = useCallback(
     async (patch: Partial<StreamerSettings>) => {
-      const next = { ...settings, ...patch };
-      setSettings(next);
+      setSettings((prev) => ({ ...prev, ...patch }));
       await fetch(`/api/settings/${handle}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -252,17 +306,46 @@ function SettingsPanel({ handle }: { handle: string }) {
       setSaved(true);
       setTimeout(() => setSaved(false), 1200);
     },
-    [handle, settings],
+    [handle],
+  );
+
+  /**
+   * Thresholds are stored in base units so the overlay can compare them against
+   * raw event amounts with BigInt — no float rounding on money.
+   */
+  const saveMinimum = useCallback(
+    (symbol: string, decimals: number, human: string) => {
+      const trimmed = human.trim();
+      const next = { ...settings.minAmountByToken };
+
+      if (trimmed === "" || Number(trimmed) === 0) {
+        delete next[symbol];
+      } else {
+        try {
+          next[symbol] = parseUnits(trimmed, decimals).toString();
+        } catch {
+          setMinError(`Nilai "${trimmed}" tidak valid untuk ${symbol}.`);
+          return;
+        }
+      }
+      setMinError(null);
+      void save({ minAmountByToken: next });
+    },
+    [save, settings.minAmountByToken],
   );
 
   return (
     <div className="panel">
-      <h2>Pengaturan alert {saved && <span className="ok">tersimpan</span>}</h2>
-      <p className="note">
-        Berlaku untuk overlay yang konek berikutnya. Refresh Browser Source di OBS setelah ganti.
+      <h2>
+        Pengaturan alert{" "}
+        {saved && <span style={{ color: "var(--signal)", marginLeft: 8 }}>tersimpan</span>}
+      </h2>
+      <p className="note" style={{ marginTop: -6 }}>
+        Berlaku untuk overlay yang tersambung berikutnya. Refresh Browser Source di OBS setelah
+        mengubah.
       </p>
 
-      <div className="row">
+      <div className="row" style={{ marginTop: 16 }}>
         <div className="field">
           <label htmlFor="lang">Bahasa TTS</label>
           <select
@@ -286,7 +369,7 @@ function SettingsPanel({ handle }: { handle: string }) {
           />
         </div>
         <div className="field">
-          <label htmlFor="volume">Volume ({Math.round(settings.volume * 100)}%)</label>
+          <label htmlFor="volume">Volume · {Math.round(settings.volume * 100)}%</label>
           <input
             id="volume"
             type="range"
@@ -299,82 +382,133 @@ function SettingsPanel({ handle }: { handle: string }) {
         </div>
       </div>
 
-      <div className="row">
-        <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
+      <div className="btn-row" style={{ marginBottom: 4 }}>
+        <label className="check">
           <input
             type="checkbox"
-            style={{ width: "auto" }}
             checked={settings.ttsEnabled}
             onChange={(e) => void save({ ttsEnabled: e.target.checked })}
           />
-          Bacain pesan (TTS)
+          Bacakan pesan (TTS)
         </label>
-        <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <label className="check">
           <input
             type="checkbox"
-            style={{ width: "auto" }}
             checked={settings.soundEnabled}
             onChange={(e) => void save({ soundEnabled: e.target.checked })}
           />
-          Bunyi chime
+          Bunyikan chime
         </label>
       </div>
+
+      <hr className="divider" />
+
+      <h2>Minimum tampil</h2>
+      <p className="note" style={{ marginTop: -6 }}>
+        Donasi di bawah nilai ini tetap tercatat di riwayat, tapi tidak memicu alert di stream.
+        Kosongkan untuk menampilkan semua.
+      </p>
+
+      <div className="row" style={{ marginTop: 14 }}>
+        {tokens.map((t) => {
+          const raw = settings.minAmountByToken?.[t.symbol];
+          const shown = raw ? formatUnits(BigInt(raw), t.decimals).replace(/\.?0+$/, "") : "";
+          return (
+            <div className="field" key={t.symbol}>
+              <label htmlFor={`min-${t.symbol}`}>Minimum {t.symbol}</label>
+              <input
+                id={`min-${t.symbol}`}
+                defaultValue={shown}
+                placeholder="0"
+                inputMode="decimal"
+                // Committed on blur rather than per keystroke: saving mid-typing
+                // would write "0." and reject a value the streamer is still typing.
+                onBlur={(e) => saveMinimum(t.symbol, t.decimals, e.target.value)}
+              />
+            </div>
+          );
+        })}
+      </div>
+      {minError && <div className="error">{minError}</div>}
     </div>
   );
 }
 
 function History({ handle }: { handle: string }) {
-  const [rows, setRows] = useState<DonationAlert[]>([]);
+  const [rows, setRows] = useState<DonationAlert[] | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     const load = () =>
       fetch(`/api/donations/${handle}`)
         .then((r) => r.json())
-        .then((d: { donations?: DonationAlert[] }) => setRows(d.donations ?? []))
-        .catch(() => {});
+        .then((d: { donations?: DonationAlert[] }) => {
+          if (!cancelled) setRows(d.donations ?? []);
+        })
+        .catch(() => {
+          if (!cancelled) setRows([]);
+        });
 
     void load();
     const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [handle]);
 
   return (
     <div className="panel">
-      <h2>Donasi terakhir</h2>
-      {rows.length === 0 && <p className="note">Belum ada donasi yang tercatat.</p>}
-      {rows.length > 0 && (
-        <table>
-          <thead>
-            <tr>
-              <th>Waktu</th>
-              <th>Dari</th>
-              <th>Jumlah</th>
-              <th>Pesan</th>
-              <th>Tx</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((d) => (
-              <tr key={d.key}>
-                <td className="note">{new Date(d.timestamp * 1000).toLocaleTimeString()}</td>
-                <td>{d.name}</td>
-                <td>
-                  {d.amountFormatted} {d.symbol}
-                </td>
-                <td>{d.message}</td>
-                <td>
-                  {d.txHash !== "0x" ? (
-                    <a href={`${explorerUrl}/tx/${d.txHash}`} target="_blank" rel="noreferrer">
-                      ↗
-                    </a>
-                  ) : (
-                    <span className="note">test</span>
-                  )}
-                </td>
+      <h2>Riwayat donasi</h2>
+      {rows === null && <div className="empty">Memuat…</div>}
+      {rows?.length === 0 && (
+        <div className="empty">
+          Belum ada donasi. Riwayat dibaca ulang dari chain setiap server dinyalakan, jadi tidak
+          hilang saat restart.
+        </div>
+      )}
+      {rows && rows.length > 0 && (
+        <div className="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>Waktu</th>
+                <th>Dari</th>
+                <th>Jumlah</th>
+                <th>Pesan</th>
+                <th>Tx</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {rows.map((d) => (
+                <tr key={d.key}>
+                  <td className="note mono">
+                    {new Date(d.timestamp * 1000).toLocaleString("id-ID", {
+                      day: "2-digit",
+                      month: "short",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                  </td>
+                  <td>{d.name}</td>
+                  <td className="mono">
+                    {d.amountFormatted} {d.symbol}
+                  </td>
+                  <td>{d.message}</td>
+                  <td>
+                    {d.txHash !== "0x" ? (
+                      <a href={`${explorerUrl}/tx/${d.txHash}`} target="_blank" rel="noreferrer">
+                        ↗
+                      </a>
+                    ) : (
+                      <span className="pill">test</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   );

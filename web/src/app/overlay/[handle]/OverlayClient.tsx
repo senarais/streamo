@@ -45,11 +45,22 @@ export default function OverlayClient({ handle }: Props) {
   const [connection, setConnection] = useState<ConnectionState>("connecting");
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [stats, setStats] = useState({ received: 0, shown: 0, lastTts: "-" });
+  /** Mirrors the queue for display only — refs are not reactive, so the debug
+   *  panel would otherwise show a length frozen at its first render. */
+  const [queueLen, setQueueLen] = useState(0);
+
+  /**
+   * Server-provided settings are held twice on purpose:
+   *  - `settings` drives rendering and must be reactive.
+   *  - `settingsRef` is read inside the async playback loop, where a stale
+   *    closure would silently apply the previous settings to a live alert.
+   */
+  const [settings, setSettings] = useState<StreamerSettings>(defaultSettings);
+  const settingsRef = useRef<StreamerSettings>(defaultSettings);
 
   const queueRef = useRef<DonationAlert[]>([]);
   const playingRef = useRef(false);
   const seenRef = useRef<Set<string>>(new Set());
-  const settingsRef = useRef<StreamerSettings>(defaultSettings);
 
   // Query params let a streamer tune the overlay straight from the OBS URL
   // without touching the dashboard: ?lang=en&hold=4000&volume=0.5&tts=0
@@ -60,29 +71,32 @@ export default function OverlayClient({ handle }: Props) {
 
   const debug = params.get("debug") === "1";
 
-  const resolveSettings = useCallback((): StreamerSettings => {
-    const base = settingsRef.current;
-    const num = (key: string, fallback: number) => {
-      const raw = params.get(key);
-      if (raw === null) return fallback;
-      const parsed = Number(raw);
-      return Number.isFinite(parsed) ? parsed : fallback;
-    };
-    const bool = (key: string, fallback: boolean) => {
-      const raw = params.get(key);
-      if (raw === null) return fallback;
-      return raw !== "0" && raw !== "false";
-    };
+  /** Layer URL overrides on top of whatever the server sent. */
+  const withOverrides = useCallback(
+    (base: StreamerSettings): StreamerSettings => {
+      const num = (key: string, fallback: number) => {
+        const raw = params.get(key);
+        if (raw === null) return fallback;
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) ? parsed : fallback;
+      };
+      const bool = (key: string, fallback: boolean) => {
+        const raw = params.get(key);
+        if (raw === null) return fallback;
+        return raw !== "0" && raw !== "false";
+      };
 
-    return {
-      ...base,
-      ttsEnabled: bool("tts", base.ttsEnabled),
-      soundEnabled: bool("sound", base.soundEnabled),
-      ttsLang: params.get("lang") ?? base.ttsLang,
-      holdMs: num("hold", base.holdMs),
-      volume: Math.min(Math.max(num("volume", base.volume), 0), 1),
-    };
-  }, [params]);
+      return {
+        ...base,
+        ttsEnabled: bool("tts", base.ttsEnabled),
+        soundEnabled: bool("sound", base.soundEnabled),
+        ttsLang: params.get("lang") ?? base.ttsLang,
+        holdMs: num("hold", base.holdMs),
+        volume: Math.min(Math.max(num("volume", base.volume), 0), 1),
+      };
+    },
+    [params],
+  );
 
   /** Play a URL to completion. Resolves on end, error, or timeout — never hangs. */
   const playUrl = useCallback((src: string, volume: number): Promise<void> => {
@@ -145,20 +159,20 @@ export default function OverlayClient({ handle }: Props) {
   }, []);
 
   const speak = useCallback(
-    async (alert: DonationAlert, settings: StreamerSettings) => {
-      const text = speechFor(alert, settings.ttsLang);
-      const url = `/api/tts?text=${encodeURIComponent(text)}&lang=${encodeURIComponent(settings.ttsLang)}`;
+    async (alert: DonationAlert, active: StreamerSettings) => {
+      const text = speechFor(alert, active.ttsLang);
+      const url = `/api/tts?text=${encodeURIComponent(text)}&lang=${encodeURIComponent(active.ttsLang)}`;
 
       try {
-        // HEAD-style probe via fetch so a 503 routes to the fallback rather than
-        // handing <audio> a JSON error body it would just fail to decode.
+        // Fetched rather than handed straight to <audio> so a 503 routes to the
+        // fallback instead of the element failing to decode a JSON error body.
         const res = await fetch(url);
         if (res.ok) {
           const blob = await res.blob();
           const objectUrl = URL.createObjectURL(blob);
           setStats((s) => ({ ...s, lastTts: res.headers.get("X-TTS-Provider") ?? "server" }));
           try {
-            await playUrl(objectUrl, settings.volume);
+            await playUrl(objectUrl, active.volume);
           } finally {
             URL.revokeObjectURL(objectUrl);
           }
@@ -169,7 +183,7 @@ export default function OverlayClient({ handle }: Props) {
         setStats((s) => ({ ...s, lastTts: "fetch failed -> browser" }));
       }
 
-      await speakFallback(text, settings.ttsLang, settings.volume);
+      await speakFallback(text, active.ttsLang, active.volume);
     },
     [playUrl, speakFallback],
   );
@@ -181,24 +195,25 @@ export default function OverlayClient({ handle }: Props) {
     try {
       while (queueRef.current.length > 0) {
         const alert = queueRef.current.shift()!;
-        const settings = resolveSettings();
+        setQueueLen(queueRef.current.length);
+        const active = withOverrides(settingsRef.current);
 
         setLeaving(false);
         setCurrent(alert);
         setStats((s) => ({ ...s, shown: s.shown + 1 }));
 
-        if (settings.soundEnabled) {
-          await playUrl(CHIME_URL, settings.volume);
+        if (active.soundEnabled) {
+          await playUrl(CHIME_URL, active.volume);
         } else {
           // Still give the card a beat to animate in.
           await new Promise((r) => setTimeout(r, 600));
         }
 
-        if (settings.ttsEnabled) {
-          await speak(alert, settings);
+        if (active.ttsEnabled) {
+          await speak(alert, active);
         }
 
-        await new Promise((r) => setTimeout(r, Math.max(settings.holdMs, 0)));
+        await new Promise((r) => setTimeout(r, Math.max(active.holdMs, 0)));
 
         setLeaving(true);
         await new Promise((r) => setTimeout(r, 340)); // matches pop-out duration
@@ -211,7 +226,7 @@ export default function OverlayClient({ handle }: Props) {
     } finally {
       playingRef.current = false;
     }
-  }, [playUrl, resolveSettings, speak]);
+  }, [playUrl, speak, withOverrides]);
 
   const enqueue = useCallback(
     (alert: DonationAlert) => {
@@ -220,8 +235,8 @@ export default function OverlayClient({ handle }: Props) {
       if (seenRef.current.has(alert.key)) return;
       seenRef.current.add(alert.key);
 
-      const settings = resolveSettings();
-      const min = settings.minAmountByToken?.[alert.symbol];
+      const active = withOverrides(settingsRef.current);
+      const min = active.minAmountByToken?.[alert.symbol];
       if (min) {
         try {
           if (BigInt(alert.amount) < BigInt(min)) return;
@@ -232,9 +247,10 @@ export default function OverlayClient({ handle }: Props) {
 
       setStats((s) => ({ ...s, received: s.received + 1 }));
       queueRef.current.push(alert);
+      setQueueLen(queueRef.current.length);
       void drain();
     },
-    [drain, resolveSettings],
+    [drain, withOverrides],
   );
 
   useEffect(() => {
@@ -246,7 +262,10 @@ export default function OverlayClient({ handle }: Props) {
         const payload = JSON.parse((event as MessageEvent).data) as {
           settings?: StreamerSettings;
         };
-        if (payload.settings) settingsRef.current = payload.settings;
+        if (payload.settings) {
+          settingsRef.current = payload.settings;
+          setSettings(payload.settings);
+        }
       } catch {
         /* keep defaults */
       }
@@ -285,7 +304,7 @@ export default function OverlayClient({ handle }: Props) {
     };
   }, [audioBlocked]);
 
-  const settings = resolveSettings();
+  const shown = withOverrides(settings);
 
   return (
     <div className={styles.stage}>
@@ -314,10 +333,10 @@ export default function OverlayClient({ handle }: Props) {
 sse     : `}
           <span className={connection === "live" ? "" : styles.bad}>{connection}</span>
           {`
-received: ${stats.received}   shown: ${stats.shown}   queued: ${queueRef.current.length}
-tts     : ${settings.ttsEnabled ? settings.ttsLang : "off"} (${stats.lastTts})
-sound   : ${settings.soundEnabled ? `on @ ${Math.round(settings.volume * 100)}%` : "off"}
-hold    : ${settings.holdMs}ms
+received: ${stats.received}   shown: ${stats.shown}   queued: ${queueLen}
+tts     : ${shown.ttsEnabled ? shown.ttsLang : "off"} (${stats.lastTts})
+sound   : ${shown.soundEnabled ? `on @ ${Math.round(shown.volume * 100)}%` : "off"}
+hold    : ${shown.holdMs}ms
 audio   : `}
           <span className={audioBlocked ? styles.bad : ""}>
             {audioBlocked ? "BLOCKED" : "ok"}

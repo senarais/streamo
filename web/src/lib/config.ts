@@ -34,6 +34,20 @@ export const explorerUrl =
 
 export const isConfigured = donationsAddress !== null;
 
+/**
+ * Block the contract was deployed in. The watcher replays from here on a cold
+ * start so the dashboard shows the streamer's full donation history instead of
+ * only what happened while the server happened to be running.
+ *
+ * Printed by `forge script script/Deploy.s.sol:Deploy`; also recoverable from
+ * `contracts/broadcast/Deploy.s.sol/<chainId>/run-latest.json`.
+ */
+export const startBlock: bigint | null = (() => {
+  const raw = process.env.NEXT_PUBLIC_START_BLOCK?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  return BigInt(raw);
+})();
+
 export type TokenConfig = {
   /** `null` symbolises native MON, matching the contract's address(0) sentinel. */
   address: Address | null;

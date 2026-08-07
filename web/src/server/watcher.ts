@@ -1,19 +1,24 @@
 import { formatUnits, getAbiItem, parseEventLogs, type Hex, type Log } from "viem";
 import { streamoDonationsAbi } from "@/lib/abi";
-import { donationsAddress, tokenFor } from "@/lib/config";
+import { donationsAddress, startBlock, tokenFor } from "@/lib/config";
 import type { DonationAlert } from "@/lib/types";
 import { publicClient } from "./chain";
 import { store } from "./store";
 import { bus } from "./bus";
 
 /**
- * Watches the chain for `Donation` events and turns them into overlay alerts.
+ * Projects the contract's event log into the alert stream and the dashboard.
+ *
+ * Two events are indexed in a single `eth_getLogs` pass:
+ *
+ *   Donation           -> overlay alert + history + running totals
+ *   StreamerRegistered -> the streamer directory on the home page
  *
  * Two paths feed the same de-duplicated sink:
  *
- *  1. `poll()` — the source of truth. Scans every block, so a donation shows up
- *     even if the donor closed their tab, paid from a different dapp, or the
- *     browser never reached us.
+ *  1. `poll()` — the source of truth. Scans every block from the contract's
+ *     deployment forward, so history is rebuilt from chain rather than only
+ *     covering whatever happened while the server was up.
  *  2. `ingestTransaction()` — the fast path. The donor's browser posts its tx
  *     hash the moment it confirms; we re-read the receipt from the chain before
  *     believing any of it, so this is a latency optimisation, not a trust hole.
@@ -22,6 +27,7 @@ import { bus } from "./bus";
  */
 
 const donationEvent = getAbiItem({ abi: streamoDonationsAbi, name: "Donation" });
+const registeredEvent = getAbiItem({ abi: streamoDonationsAbi, name: "StreamerRegistered" });
 
 /**
  * The public Monad RPC rejects `eth_getLogs` spans wider than 100 blocks with
@@ -32,13 +38,19 @@ const CHUNK_BLOCKS = BigInt(process.env.WATCHER_CHUNK_BLOCKS ?? "100");
 /** Re-scan this many already-seen blocks each tick to absorb shallow reorgs. */
 const RESCAN_OVERLAP = BigInt(process.env.WATCHER_RESCAN_OVERLAP ?? "5");
 
-/** Ceiling on chunks per tick so a cold start can't hammer the RPC. */
-const MAX_CHUNKS_PER_TICK = Number(process.env.WATCHER_MAX_CHUNKS_PER_TICK ?? "20");
+/**
+ * Chunks per tick. Generous so a cold start catches up quickly, but bounded so
+ * a months-old contract can't fire thousands of requests in one go.
+ */
+const MAX_CHUNKS_PER_TICK = Number(process.env.WATCHER_MAX_CHUNKS_PER_TICK ?? "40");
 
 const POLL_INTERVAL_MS = Number(process.env.WATCHER_POLL_MS ?? "1000");
 
-/** On a first run with no cursor, how far back to look. 0 = only new donations. */
-const BACKFILL_BLOCKS = BigInt(process.env.WATCHER_BACKFILL_BLOCKS ?? "0");
+/**
+ * Fallback when NEXT_PUBLIC_START_BLOCK is unset: how far back a cold start
+ * looks. Only used when we don't know the deployment block.
+ */
+const FALLBACK_LOOKBACK = BigInt(process.env.WATCHER_BACKFILL_BLOCKS ?? "0");
 
 type WatcherState = {
   running: boolean;
@@ -47,6 +59,9 @@ type WatcherState = {
   lastTickAt: number | null;
   consecutiveErrors: number;
   processed: number;
+  /** True while the initial replay from the deployment block is still running. */
+  syncing: boolean;
+  headBlock: string | null;
 };
 
 const globalRef = globalThis as unknown as { __streamoWatcher?: WatcherState };
@@ -57,9 +72,12 @@ const state: WatcherState = (globalRef.__streamoWatcher ??= {
   lastTickAt: null,
   consecutiveErrors: 0,
   processed: 0,
+  syncing: false,
+  headBlock: null,
 });
 
 type DonationLog = Log<bigint, number, false, typeof donationEvent>;
+type RegisteredLog = Log<bigint, number, false, typeof registeredEvent>;
 
 function toAlert(log: DonationLog, source: DonationAlert["source"]): DonationAlert | null {
   const args = log.args;
@@ -103,70 +121,123 @@ function trimAmount(value: string): string {
 
 /**
  * De-duplicate, persist, and fan out. Safe to call from both ingest paths.
- * Returns true if this call was the one that delivered the alert.
+ *
+ * `announce` is false while replaying history on a cold start: those donations
+ * already happened, and firing them at the overlay would spam the stream with
+ * days-old alerts on every restart.
  */
-function deliver(alert: DonationAlert): boolean {
+function deliver(alert: DonationAlert, announce: boolean): boolean {
   if (!store.claim(alert.key)) return false;
   store.record(alert);
-  bus.publish(alert);
+  if (announce) bus.publish(alert);
   state.processed += 1;
-  console.log(
-    `[streamo/watcher] ${alert.source} donation #${alert.id} ` +
-      `${alert.amountFormatted} ${alert.symbol} -> ${alert.handle || alert.streamer} ` +
-      `from ${alert.name}`,
-  );
+
+  if (announce) {
+    console.log(
+      `[streamo/watcher] ${alert.source} donation #${alert.id} ` +
+        `${alert.amountFormatted} ${alert.symbol} -> ${alert.handle || alert.streamer} ` +
+        `from ${alert.name}`,
+    );
+  }
   return true;
 }
 
-async function scanRange(fromBlock: bigint, toBlock: bigint): Promise<number> {
-  if (!donationsAddress) return 0;
+function handleRegistration(log: RegisteredLog) {
+  const handle = log.args.handle;
+  const streamer = log.args.streamer;
+  if (!handle || !streamer) return;
+  if (!store.claim(`reg:${log.transactionHash}:${log.logIndex}`)) return;
+
+  // Registration events carry no timestamp, and fetching the block for each one
+  // would double the RPC traffic during a replay. Block number is monotonic and
+  // good enough for ordering the directory; wall-clock precision isn't needed.
+  store.registerStreamer(handle, streamer, Math.floor(Date.now() / 1000));
+  console.log(`[streamo/watcher] streamer registered: @${handle} -> ${streamer}`);
+}
+
+async function scanRange(fromBlock: bigint, toBlock: bigint, announce: boolean) {
+  if (!donationsAddress) return;
+
+  // Both events in one request — halves the RPC round-trips during replay.
   const logs = await publicClient.getLogs({
     address: donationsAddress,
-    event: donationEvent,
+    events: [donationEvent, registeredEvent],
     fromBlock,
     toBlock,
   });
 
-  let delivered = 0;
   for (const log of logs) {
-    const alert = toAlert(log as DonationLog, "chain");
-    if (alert && deliver(alert)) delivered += 1;
+    const named = log as unknown as { eventName?: string };
+    if (named.eventName === "StreamerRegistered") {
+      handleRegistration(log as unknown as RegisteredLog);
+      continue;
+    }
+    if (named.eventName === "Donation") {
+      const alert = toAlert(log as unknown as DonationLog, "chain");
+      if (alert) deliver(alert, announce);
+    }
   }
-  return delivered;
 }
 
 async function tick() {
   if (!donationsAddress) return;
 
   const latest = await publicClient.getBlockNumber();
+  state.headBlock = latest.toString();
 
   let cursor = store.cursor;
   if (cursor === null) {
-    cursor = latest > BACKFILL_BLOCKS ? latest - BACKFILL_BLOCKS : 0n;
+    // Prefer the deployment block: it makes the first run rebuild the full
+    // history instead of starting blind at the current head.
+    if (startBlock !== null) {
+      cursor = startBlock > 0n ? startBlock - 1n : 0n;
+      console.log(`[streamo/watcher] cold start, replaying from deploy block ${startBlock}`);
+    } else {
+      cursor = latest > FALLBACK_LOOKBACK ? latest - FALLBACK_LOOKBACK : 0n;
+      console.warn(
+        "[streamo/watcher] NEXT_PUBLIC_START_BLOCK not set — history before this " +
+          `boot will be missing. Starting at block ${cursor}.`,
+      );
+    }
     store.setCursor(cursor);
-    console.log(`[streamo/watcher] cold start, cursor set to block ${cursor}`);
   }
 
-  if (latest <= cursor) return;
+  if (latest <= cursor) {
+    state.syncing = false;
+    return;
+  }
 
   // Step back a few blocks so a shallow reorg can't strand a log we skipped.
   // Re-reading already-claimed keys is free — `deliver` drops them.
   const overlapStart = cursor + 1n - RESCAN_OVERLAP;
   let from = overlapStart > 0n ? overlapStart : 0n;
 
+  // More than one chunk behind means this is a replay, not live tailing. Old
+  // donations get recorded but must not be announced to the overlay.
+  const behind = latest - cursor;
+  const replaying = behind > CHUNK_BLOCKS;
+  state.syncing = replaying;
+
   let chunks = 0;
   let highest = cursor;
 
   while (from <= latest && chunks < MAX_CHUNKS_PER_TICK) {
     const to = from + CHUNK_BLOCKS - 1n < latest ? from + CHUNK_BLOCKS - 1n : latest;
-    await scanRange(from, to);
-    if (to > highest) highest = to;
+    await scanRange(from, to, !replaying);
+
+    if (to > highest) {
+      highest = to;
+      // Advance after every chunk rather than once at the end of the tick: a
+      // long replay is then resumable instead of redoing thousands of blocks
+      // after a crash, and /api/status shows real progress while it runs.
+      store.setCursor(highest);
+    }
+
     from = to + 1n;
     chunks += 1;
   }
 
-  // Only ever move the cursor forward, never back onto the overlap window.
-  if (highest > cursor) store.setCursor(highest);
+  if (highest >= latest) state.syncing = false;
 }
 
 async function loop() {
@@ -188,10 +259,12 @@ async function loop() {
   } finally {
     state.lastTickAt = Date.now();
     if (state.running) {
-      // Exponential-ish backoff while the RPC is unhappy, capped at 15s.
       const delay =
         state.consecutiveErrors === 0
-          ? POLL_INTERVAL_MS
+          ? // Drain a backlog as fast as the RPC allows; idle politely once caught up.
+            state.syncing
+            ? 50
+            : POLL_INTERVAL_MS
           : Math.min(POLL_INTERVAL_MS * 2 ** Math.min(state.consecutiveErrors, 4), 15_000);
       state.timer = setTimeout(loop, delay);
       state.timer.unref?.();
@@ -253,18 +326,24 @@ export async function ingestTransaction(
   let delivered = 0;
   for (const log of ours) {
     const alert = toAlert(log as unknown as DonationLog, "instant");
-    if (alert && deliver(alert)) delivered += 1;
+    if (alert && deliver(alert, true)) delivered += 1;
   }
 
   return { delivered, found: ours.length, status: "ok" };
 }
 
 export function watcherStatus() {
+  const cursor = store.cursor;
+  const head = state.headBlock ? BigInt(state.headBlock) : null;
   return {
     running: state.running,
     configured: donationsAddress !== null,
     contract: donationsAddress,
-    cursorBlock: store.cursor?.toString() ?? null,
+    startBlock: startBlock?.toString() ?? null,
+    cursorBlock: cursor?.toString() ?? null,
+    headBlock: state.headBlock,
+    blocksBehind: cursor !== null && head !== null ? (head - cursor).toString() : null,
+    syncing: state.syncing,
     lastTickAt: state.lastTickAt,
     lastError: state.lastError,
     consecutiveErrors: state.consecutiveErrors,

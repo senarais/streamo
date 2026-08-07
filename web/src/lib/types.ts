@@ -32,8 +32,27 @@ export type DonationAlert = {
   source: "chain" | "instant" | "test";
 };
 
+/**
+ * A streamer discovered from the contract's `StreamerRegistered` events.
+ * Rebuilt from chain on every cold start, so this is never stale invented data.
+ */
+export type StreamerProfile = {
+  handle: string;
+  /** Lowercased payout address. */
+  address: string;
+  /** Unix seconds of the registration block. */
+  registeredAt: number;
+  /** Number of donations the watcher has seen for this streamer. */
+  donationCount: number;
+  /** Gross totals in base units, keyed by token symbol. */
+  totalsBySymbol: Record<string, { amount: string; decimals: number }>;
+};
+
 export type StreamerSettings = {
-  /** Alerts below this amount are still recorded but never shown on stream. */
+  /**
+   * Alerts below this amount are recorded but never shown on stream, keyed by
+   * token symbol. Values are base units (wei-equivalent) so they survive JSON.
+   */
   minAmountByToken: Record<string, string>;
   ttsEnabled: boolean;
   /** BCP-47 tag passed to the TTS engine, e.g. "id" or "en". */

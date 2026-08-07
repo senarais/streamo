@@ -42,5 +42,8 @@ contract Deploy is Script {
         console.log("NEXT_PUBLIC_DONATIONS_ADDRESS=%s", address(rail));
         console.log("NEXT_PUBLIC_TOKEN_MUSDC=%s", address(musdc));
         console.log("NEXT_PUBLIC_TOKEN_MBTC=%s", address(mbtc));
+        // Lets the watcher replay the full donation history on a cold start
+        // instead of only seeing donations made while the server was running.
+        console.log("NEXT_PUBLIC_START_BLOCK=%s", block.number);
     }
 }
