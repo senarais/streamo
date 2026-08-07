@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { useAccount, useChainId, useConfig, useReadContract, useWriteContract } from "wagmi";
+import { useAccount, useConfig, useReadContract, useWriteContract } from "wagmi";
 import { formatUnits, parseUnits } from "viem";
 import { streamoDonationsAbi } from "@/lib/abi";
 import { donationsAddress, activeChain, explorerUrl, gasCeilings, tokens } from "@/lib/config";
@@ -13,8 +13,10 @@ import { defaultSettings } from "@/lib/types";
 
 export default function DashboardClient() {
   const config = useConfig();
-  const { address: account, isConnected } = useAccount();
-  const chainId = useChainId();
+  // chainId from the account, not useChainId(): the latter reports the config's
+  // chain (always Monad here) and would let registration be submitted while the
+  // wallet sits on another network. See the note in WalletButton.
+  const { address: account, isConnected, chainId } = useAccount();
   const { writeContractAsync } = useWriteContract();
 
   const [handleInput, setHandleInput] = useState("");

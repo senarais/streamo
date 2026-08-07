@@ -1,7 +1,7 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
-import { useAccount, useConnect, useDisconnect, useChainId, useSwitchChain } from "wagmi";
+import { useAccount, useConnect, useDisconnect, useSwitchChain } from "wagmi";
 import { activeChain } from "@/lib/config";
 
 /**
@@ -63,10 +63,18 @@ export function WalletButton() {
     walletStore.getServerSnapshot,
   );
 
-  const { address, isConnected } = useAccount();
+  /**
+   * `chainId` MUST come from the account, not from `useChainId()`.
+   *
+   * `useChainId()` returns `config.state.chainId` — the chain wagmi's config is
+   * pointed at. This config lists only Monad, so that hook can never return
+   * anything else, and the wrong-network guard below would never fire even with
+   * the wallet sitting on a completely different chain. `useAccount().chainId`
+   * comes from the live connector and reports the wallet's real chain.
+   */
+  const { address, isConnected, chainId } = useAccount();
   const { connect, connectors, isPending, error } = useConnect();
   const { disconnect } = useDisconnect();
-  const chainId = useChainId();
   const { switchChain, isPending: switching } = useSwitchChain();
 
   if (!mounted) {
@@ -114,7 +122,9 @@ export function WalletButton() {
     );
   }
 
-  const wrongNetwork = chainId !== activeChain.id;
+  // `chainId` is undefined for a heartbeat right after connecting; don't flash a
+  // scary banner before the connector has reported where it actually is.
+  const wrongNetwork = chainId !== undefined && chainId !== activeChain.id;
 
   return (
     <div>
@@ -123,7 +133,11 @@ export function WalletButton() {
           {address?.slice(0, 6)}…{address?.slice(-4)}
         </span>
         <span className={`pill ${wrongNetwork ? "pill-live" : ""}`}>
-          {wrongNetwork ? `Chain ${chainId}` : activeChain.name}
+          {chainId === undefined
+            ? "Mendeteksi chain…"
+            : wrongNetwork
+              ? `Chain ${chainId}`
+              : activeChain.name}
         </span>
         <button className="secondary small" onClick={() => disconnect()}>
           Putuskan

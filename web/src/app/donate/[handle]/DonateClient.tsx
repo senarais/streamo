@@ -4,7 +4,6 @@ import { useEffect, useMemo, useState } from "react";
 import {
   useAccount,
   useBalance,
-  useChainId,
   useConfig,
   useReadContract,
   useWaitForTransactionReceipt,
@@ -30,8 +29,10 @@ type Status =
 
 export default function DonateClient({ handle }: { handle: string }) {
   const config = useConfig();
-  const { address: account, isConnected } = useAccount();
-  const chainId = useChainId();
+  // chainId from the account, not useChainId(): the latter reports the config's
+  // chain (always Monad here) and would let a donor submit while their wallet
+  // sits on another network. See the note in WalletButton.
+  const { address: account, isConnected, chainId } = useAccount();
   const { writeContractAsync } = useWriteContract();
 
   const [symbol, setSymbol] = useState(tokens[0].symbol);
@@ -187,7 +188,7 @@ export default function DonateClient({ handle }: { handle: string }) {
     }
   }
 
-  const wrongNetwork = isConnected && chainId !== activeChain.id;
+  const wrongNetwork = isConnected && chainId !== undefined && chainId !== activeChain.id;
   const busy = status.kind === "working";
 
   return (
@@ -309,6 +310,13 @@ export default function DonateClient({ handle }: { handle: string }) {
               {!isConnected && (
                 <p className="note" style={{ marginTop: 12 }}>
                   Hubungkan wallet dulu di panel di atas.
+                </p>
+              )}
+
+              {wrongNetwork && (
+                <p className="note" style={{ marginTop: 12 }}>
+                  Wallet kamu di chain {chainId}. Pindah ke {activeChain.name} di panel Wallet
+                  sebelum donasi.
                 </p>
               )}
 
