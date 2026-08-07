@@ -1,8 +1,76 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { useAccount, useConnect, useDisconnect, useSwitchChain } from "wagmi";
+import type { Connector } from "wagmi";
 import { activeChain } from "@/lib/config";
+
+type Eip1193 = { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> };
+
+/** MetaMask's code for "user clicked reject". */
+const USER_REJECTED = 4001;
+
+function errorCode(err: unknown): number | undefined {
+  return typeof err === "object" && err !== null ? (err as { code?: number }).code : undefined;
+}
+
+/**
+ * Ask the wallet to re-confirm which accounts this site may see.
+ *
+ * wagmi's connect() ends up at `eth_requestAccounts`, which resolves *silently*
+ * once a site has been authorised — so pressing "Connect" a second time appears
+ * to do nothing at all. `wallet_requestPermissions` (EIP-2255) always opens the
+ * account picker, which is the confirmation people expect to see.
+ *
+ * Returns false only when the user rejected the prompt. Wallets that don't
+ * implement the method fall through to the normal connect path.
+ */
+async function requestAccountPermission(connector: Connector): Promise<boolean> {
+  let provider: unknown;
+  try {
+    provider = await connector.getProvider();
+  } catch {
+    return true;
+  }
+
+  const request = (provider as Eip1193 | undefined)?.request;
+  if (typeof request !== "function") return true;
+
+  try {
+    await (provider as Eip1193).request({
+      method: "wallet_requestPermissions",
+      params: [{ eth_accounts: {} }],
+    });
+    return true;
+  } catch (err) {
+    if (errorCode(err) === USER_REJECTED) return false;
+    // -32601 / -32602: wallet doesn't support EIP-2255. Let connect() handle it.
+    return true;
+  }
+}
+
+/**
+ * Hand the permission back so the next connect prompts again.
+ *
+ * Without this, "Disconnect" only clears wagmi's local state: the site keeps its
+ * MetaMask authorisation, so reconnecting never asks anything. MetaMask-only —
+ * other wallets simply keep the local disconnect.
+ */
+async function revokeAccountPermission(connector: Connector | undefined): Promise<boolean> {
+  if (!connector) return false;
+  try {
+    const provider = (await connector.getProvider()) as Eip1193 | undefined;
+    await provider?.request({
+      method: "wallet_revokePermissions",
+      params: [{ eth_accounts: {} }],
+    });
+    return true;
+  } catch {
+    // -32601 on MetaMask builds without revocation support. The local
+    // disconnect still happened; the site just keeps its authorisation.
+    return false;
+  }
+}
 
 /**
  * Both of these read browser-only state that the server cannot know.
@@ -72,10 +140,29 @@ export function WalletButton() {
    * the wallet sitting on a completely different chain. `useAccount().chainId`
    * comes from the live connector and reports the wallet's real chain.
    */
-  const { address, isConnected, chainId } = useAccount();
+  const { address, isConnected, chainId, connector: activeConnector } = useAccount();
   const { connect, connectors, isPending, error } = useConnect();
   const { disconnect } = useDisconnect();
   const { switchChain, isPending: switching } = useSwitchChain();
+  const [asking, setAsking] = useState(false);
+  /** Null until a disconnect has been attempted; false when the wallet refused. */
+  const [revoked, setRevoked] = useState<boolean | null>(null);
+
+  async function handleConnect(connector: Connector) {
+    setAsking(true);
+    try {
+      const approved = await requestAccountPermission(connector);
+      if (!approved) return; // user closed the MetaMask prompt
+      connect({ connector });
+    } finally {
+      setAsking(false);
+    }
+  }
+
+  async function handleDisconnect() {
+    disconnect();
+    setRevoked(await revokeAccountPermission(activeConnector));
+  }
 
   if (!mounted) {
     return (
@@ -112,11 +199,24 @@ export function WalletButton() {
     return (
       <div>
         <button
-          onClick={() => injectedConnector && connect({ connector: injectedConnector })}
-          disabled={isPending}
+          onClick={() => injectedConnector && void handleConnect(injectedConnector)}
+          disabled={isPending || asking}
         >
-          {isPending ? "Menghubungkan…" : "Hubungkan Wallet"}
+          {asking ? "Cek wallet kamu…" : isPending ? "Menghubungkan…" : "Hubungkan Wallet"}
         </button>
+        {/*
+          Once a site holds MetaMask's eth_accounts permission, both
+          eth_requestAccounts and wallet_requestPermissions resolve without
+          asking anything — so this button connects instantly and looks like it
+          did nothing. Say so, rather than let it read as broken.
+        */}
+        {revoked === false && (
+          <p className="note" style={{ marginTop: 10 }}>
+            Situs ini masih diizinkan di MetaMask, jadi menghubungkan lagi tidak akan
+            memunculkan konfirmasi. Kalau mau lihat popup-nya: buka MetaMask →{" "}
+            <strong>Connected sites</strong> → hapus <code>localhost:3000</code>.
+          </p>
+        )}
         {error && <div className="error">{error.message}</div>}
       </div>
     );
@@ -139,7 +239,7 @@ export function WalletButton() {
               ? `Chain ${chainId}`
               : activeChain.name}
         </span>
-        <button className="secondary small" onClick={() => disconnect()}>
+        <button className="secondary small" onClick={() => void handleDisconnect()}>
           Putuskan
         </button>
       </div>
