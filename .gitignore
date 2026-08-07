@@ -1,0 +1,17 @@
+# Foundry
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+contracts/lib/
+
+# Node
+node_modules/
+.next/
+
+# Secrets — never commit a private key
+.env
+.env.local
+contracts/.env
+
+# Streamo runtime state
+web/.streamo/
