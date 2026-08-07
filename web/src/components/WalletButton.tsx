@@ -7,54 +7,43 @@ import { activeChain } from "@/lib/config";
 
 type Eip1193 = { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> };
 
-/** MetaMask's code for "user clicked reject". */
-const USER_REJECTED = 4001;
-
-function errorCode(err: unknown): number | undefined {
-  return typeof err === "object" && err !== null ? (err as { code?: number }).code : undefined;
-}
+/** False during SSR, true once hydrated — the wallet UI can't render on the server. */
+const mountedStore = {
+  subscribe: () => () => {},
+  getSnapshot: () => true,
+  getServerSnapshot: () => false,
+};
 
 /**
- * Ask the wallet to re-confirm which accounts this site may see.
+ * Pick the connectors worth showing.
  *
- * wagmi's connect() ends up at `eth_requestAccounts`, which resolves *silently*
- * once a site has been authorised — so pressing "Connect" a second time appears
- * to do nothing at all. `wallet_requestPermissions` (EIP-2255) always opens the
- * account picker, which is the confirmation people expect to see.
+ * wagmi discovers every installed wallet through EIP-6963 (`mipd`) and exposes
+ * one connector per wallet, keyed by its rdns — `io.metamask`, `app.phantom`.
+ * The generic `injected()` connector is different: it grabs whatever is sitting
+ * on `window.ethereum`.
  *
- * Returns false only when the user rejected the prompt. Wallets that don't
- * implement the method fall through to the normal connect path.
+ * That distinction matters. When two wallets are installed they fight over
+ * `window.ethereum`, and the winner is often a compatibility shim that reports
+ * `isMetaMask: true` while quietly dropping requests — `wallet_switchEthereumChain`
+ * resolves successfully and the chain never changes. Connecting through the
+ * EIP-6963 connector talks to the real extension instead, so switching chains,
+ * account prompts and signing all behave.
+ *
+ * So: prefer discovered wallets, and fall back to the generic connector only
+ * when nothing announced itself.
  */
-async function requestAccountPermission(connector: Connector): Promise<boolean> {
-  let provider: unknown;
-  try {
-    provider = await connector.getProvider();
-  } catch {
-    return true;
-  }
-
-  const request = (provider as Eip1193 | undefined)?.request;
-  if (typeof request !== "function") return true;
-
-  try {
-    await (provider as Eip1193).request({
-      method: "wallet_requestPermissions",
-      params: [{ eth_accounts: {} }],
-    });
-    return true;
-  } catch (err) {
-    if (errorCode(err) === USER_REJECTED) return false;
-    // -32601 / -32602: wallet doesn't support EIP-2255. Let connect() handle it.
-    return true;
-  }
+function usableConnectors(connectors: readonly Connector[]): Connector[] {
+  const discovered = connectors.filter((c) => c.id !== "injected");
+  return discovered.length > 0 ? discovered : [...connectors];
 }
 
 /**
- * Hand the permission back so the next connect prompts again.
+ * Hand the account permission back so the next connect prompts again.
  *
- * Without this, "Disconnect" only clears wagmi's local state: the site keeps its
- * MetaMask authorisation, so reconnecting never asks anything. MetaMask-only —
- * other wallets simply keep the local disconnect.
+ * Without this, disconnecting only clears wagmi's local state: the site keeps
+ * its authorisation, so reconnecting never asks anything. Not every wallet
+ * implements revocation — MetaMask added it in 11.x and older builds answer
+ * -32601, in which case the local disconnect is all we get.
  */
 async function revokeAccountPermission(connector: Connector | undefined): Promise<boolean> {
   if (!connector) return false;
@@ -66,69 +55,15 @@ async function revokeAccountPermission(connector: Connector | undefined): Promis
     });
     return true;
   } catch {
-    // -32601 on MetaMask builds without revocation support. The local
-    // disconnect still happened; the site just keeps its authorisation.
     return false;
   }
 }
 
-/**
- * Both of these read browser-only state that the server cannot know.
- *
- * `useSyncExternalStore` is the right tool rather than `useState` + `useEffect`:
- * it gives React an explicit server snapshot to render during SSR and a client
- * snapshot to hydrate with, without a setState-in-effect round trip.
- */
-
-/** False during SSR, true once hydrated — the classic wallet-UI mount guard. */
-const mountedStore = {
-  subscribe: () => () => {},
-  getSnapshot: () => true,
-  getServerSnapshot: () => false,
-};
-
-/**
- * Whether a wallet extension is actually installed.
- *
- * This cannot be inferred from wagmi's connector list: `injected()` is always
- * registered whether or not a wallet exists, so checking the list would always
- * say "installed" and the real failure would surface as a raw
- * ConnectorNotFoundError. `window.ethereum` is the honest signal.
- */
-const walletStore = {
-  subscribe: (onChange: () => void) => {
-    // Extensions announce themselves asynchronously (EIP-6963); one that injects
-    // late would otherwise be reported as missing forever.
-    window.addEventListener("eip6963:announceProvider", onChange);
-    const retry = setTimeout(onChange, 800);
-    return () => {
-      window.removeEventListener("eip6963:announceProvider", onChange);
-      clearTimeout(retry);
-    };
-  },
-  getSnapshot: () => Boolean((window as { ethereum?: unknown }).ethereum),
-  // Assume present on the server so the "install a wallet" banner never flashes
-  // before hydration has had a chance to look.
-  getServerSnapshot: () => true,
-};
-
-/**
- * Connect / disconnect, plus a wrong-network guard.
- *
- * Rendered only after mount: wagmi's `ssr: true` means the server has no idea
- * which wallet the user has, so painting a connected state during SSR would
- * hydrate into a mismatch.
- */
 export function WalletButton() {
   const mounted = useSyncExternalStore(
     mountedStore.subscribe,
     mountedStore.getSnapshot,
     mountedStore.getServerSnapshot,
-  );
-  const hasWallet = useSyncExternalStore(
-    walletStore.subscribe,
-    walletStore.getSnapshot,
-    walletStore.getServerSnapshot,
   );
 
   /**
@@ -137,32 +72,13 @@ export function WalletButton() {
    * `useChainId()` returns `config.state.chainId` — the chain wagmi's config is
    * pointed at. This config lists only Monad, so that hook can never return
    * anything else, and the wrong-network guard below would never fire even with
-   * the wallet sitting on a completely different chain. `useAccount().chainId`
-   * comes from the live connector and reports the wallet's real chain.
+   * the wallet sitting on a completely different chain.
    */
   const { address, isConnected, chainId, connector: activeConnector } = useAccount();
-  const { connect, connectors, isPending, error } = useConnect();
+  const { connect, connectors, isPending, variables, error } = useConnect();
   const { disconnect } = useDisconnect();
-  const { switchChain, isPending: switching } = useSwitchChain();
-  const [asking, setAsking] = useState(false);
-  /** Null until a disconnect has been attempted; false when the wallet refused. */
+  const { switchChain, isPending: switching, error: switchError } = useSwitchChain();
   const [revoked, setRevoked] = useState<boolean | null>(null);
-
-  async function handleConnect(connector: Connector) {
-    setAsking(true);
-    try {
-      const approved = await requestAccountPermission(connector);
-      if (!approved) return; // user closed the MetaMask prompt
-      connect({ connector });
-    } finally {
-      setAsking(false);
-    }
-  }
-
-  async function handleDisconnect() {
-    disconnect();
-    setRevoked(await revokeAccountPermission(activeConnector));
-  }
 
   if (!mounted) {
     return (
@@ -173,62 +89,86 @@ export function WalletButton() {
   }
 
   if (!isConnected) {
-    const injectedConnector = connectors.find((c) => c.id === "injected") ?? connectors[0];
+    const options = usableConnectors(connectors);
 
-    if (!hasWallet) {
+    if (options.length === 0) {
       return (
-        <div>
-          <div className="banner" style={{ marginBottom: 12 }}>
-            Belum ada wallet extension di browser ini. Install{" "}
-            <a href="https://metamask.io/download/" target="_blank" rel="noreferrer">
-              MetaMask
-            </a>{" "}
-            atau{" "}
-            <a href="https://rabby.io/" target="_blank" rel="noreferrer">
-              Rabby
-            </a>
-            , lalu muat ulang halaman.
-          </div>
-          <button className="secondary" onClick={() => window.location.reload()}>
-            Muat ulang
-          </button>
+        <div className="banner" style={{ marginBottom: 0 }}>
+          Tidak ada wallet terdeteksi di browser ini. Install{" "}
+          <a href="https://metamask.io/download/" target="_blank" rel="noreferrer">
+            MetaMask
+          </a>{" "}
+          atau{" "}
+          <a href="https://rabby.io/" target="_blank" rel="noreferrer">
+            Rabby
+          </a>
+          , lalu muat ulang halaman.
         </div>
       );
     }
 
     return (
       <div>
-        <button
-          onClick={() => injectedConnector && void handleConnect(injectedConnector)}
-          disabled={isPending || asking}
-        >
-          {asking ? "Cek wallet kamu…" : isPending ? "Menghubungkan…" : "Hubungkan Wallet"}
-        </button>
-        {/*
-          Once a site holds MetaMask's eth_accounts permission, both
-          eth_requestAccounts and wallet_requestPermissions resolve without
-          asking anything — so this button connects instantly and looks like it
-          did nothing. Say so, rather than let it read as broken.
-        */}
-        {revoked === false && (
+        <div className="btn-row">
+          {options.map((c) => {
+            const busy = isPending && variables?.connector === c;
+            return (
+              <button key={c.uid} onClick={() => connect({ connector: c })} disabled={isPending}>
+                {c.icon && (
+                  // EIP-6963 icons are data URIs, so no external request here.
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={c.icon}
+                    alt=""
+                    width={16}
+                    height={16}
+                    style={{ verticalAlign: "-3px", marginRight: 8, borderRadius: 4 }}
+                  />
+                )}
+                {busy ? "Membuka wallet…" : c.name}
+              </button>
+            );
+          })}
+        </div>
+
+        {options.length > 1 && (
           <p className="note" style={{ marginTop: 10 }}>
-            Situs ini masih diizinkan di MetaMask, jadi menghubungkan lagi tidak akan
-            memunculkan konfirmasi. Kalau mau lihat popup-nya: buka MetaMask →{" "}
-            <strong>Connected sites</strong> → hapus <code>localhost:3000</code>.
+            Terdeteksi {options.length} wallet. Pilih yang mau dipakai — Streamo langsung
+            bicara ke ekstensi itu, bukan ke <code>window.ethereum</code> yang bisa direbut
+            wallet lain.
           </p>
         )}
+
+        {revoked === false && (
+          <p className="note" style={{ marginTop: 10 }}>
+            Wallet ini tidak mendukung pencabutan izin dari halaman web, jadi menghubungkan
+            lagi bisa langsung tersambung tanpa konfirmasi. Untuk memaksa popup: buka wallet
+            → <strong>Connected sites</strong> → hapus <code>localhost:3000</code>.
+          </p>
+        )}
+
         {error && <div className="error">{error.message}</div>}
       </div>
     );
   }
 
-  // `chainId` is undefined for a heartbeat right after connecting; don't flash a
-  // scary banner before the connector has reported where it actually is.
+  // `chainId` is briefly undefined right after connecting; don't flash a banner
+  // before the connector has reported where it actually is.
   const wrongNetwork = chainId !== undefined && chainId !== activeChain.id;
 
   return (
     <div>
       <div className="btn-row">
+        {activeConnector?.icon && (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            src={activeConnector.icon}
+            alt=""
+            width={18}
+            height={18}
+            style={{ borderRadius: 4 }}
+          />
+        )}
         <span className="mono" title={address}>
           {address?.slice(0, 6)}…{address?.slice(-4)}
         </span>
@@ -239,19 +179,27 @@ export function WalletButton() {
               ? `Chain ${chainId}`
               : activeChain.name}
         </span>
-        <button className="secondary small" onClick={() => void handleDisconnect()}>
+        <button
+          className="secondary small"
+          onClick={async () => {
+            disconnect();
+            setRevoked(await revokeAccountPermission(activeConnector));
+          }}
+        >
           Putuskan
         </button>
       </div>
 
       {wrongNetwork && (
         <div className="banner banner-live" style={{ marginTop: 14, marginBottom: 0 }}>
-          Wallet sedang di chain {chainId}. Streamo jalan di {activeChain.name} ({activeChain.id}).
+          Wallet sedang di chain {chainId}. Streamo jalan di {activeChain.name} ({activeChain.id}
+          ).
           <div style={{ marginTop: 10 }}>
             <button onClick={() => switchChain({ chainId: activeChain.id })} disabled={switching}>
               {switching ? "Memindahkan…" : `Pindah ke ${activeChain.name}`}
             </button>
           </div>
+          {switchError && <div className="error">{switchError.message}</div>}
         </div>
       )}
     </div>
